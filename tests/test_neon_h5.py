@@ -1,5 +1,5 @@
 """
-Tests for isofit.utils.neon_h5
+Tests for isofit.utils.neon_h5:
 
 A synthetic NEON HDF5 file is constructed in a temporary directory for each
 test so no real data file is required.  The structure mirrors the actual NEON

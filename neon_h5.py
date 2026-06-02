@@ -12,7 +12,7 @@ that ISOFIT's apply_oe expects:
 - ``.loc``  — per-pixel location (easting, northing, elevation), BIL
 - ``.obs``  — per-pixel observation geometry (angles, path length, time), BIP
 
-Call graph
+Call graph:
 ----------
 ::
 
