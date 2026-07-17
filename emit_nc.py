@@ -41,6 +41,7 @@ Call graph:
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import h5py
@@ -85,6 +86,8 @@ def _write_envi_header(
     wavelengths: np.ndarray | None = None,
     fwhm: np.ndarray | None = None,
     band_names: list[str] | None = None,
+    map_info: str | None = None,
+    coord_sys: str | None = None,
     description: str = "EMIT netCDF → ENVI",
 ) -> None:
     """
@@ -97,7 +100,7 @@ def _write_envi_header(
     samples, lines, bands : int
         Spatial and spectral dimensions.
     interleave : str
-        ``"bil"`` or ``"bip"``.
+        ``"bil"``, ``"bip"``, or ``"bsq"``.
     no_data : float
         Fill value written to the ``data ignore value`` field.
     wavelengths : np.ndarray, optional
@@ -106,6 +109,12 @@ def _write_envi_header(
         Full-width half-maximum values in nm.
     band_names : list[str], optional
         Per-band labels.
+    map_info : str, optional
+        ENVI map info string. Only meaningful for data on a regular map
+        grid — the native EMIT swath grid is not, so ``.rad``/``.loc``/
+        ``.obs`` outputs never set this; only orthorectified outputs do.
+    coord_sys : str, optional
+        Coordinate system (WKT) string, paired with ``map_info``.
     description : str
         Short description written into the header.
     """
@@ -128,6 +137,10 @@ def _write_envi_header(
         rows.append("fwhm = {" + ", ".join(f"{v:.6f}" for v in fwhm) + "}")
     if band_names is not None:
         rows.append("band names = {" + ", ".join(band_names) + "}")
+    if map_info is not None:
+        rows.append(f"map info = {{{map_info}}}")
+    if coord_sys is not None:
+        rows.append(f"coordinate system string = {{{coord_sys}}}")
 
     Path(path).write_text("\n".join(rows) + "\n")
 
@@ -363,3 +376,204 @@ def convert_emit_nc(
         "obs": obs,
         "obs_hdr": obs_hdr,
     }
+
+
+# ---------------------------------------------------------------------------
+# Orthorectification
+#
+# apply_oe runs on the native (non-orthorectified) swath grid produced above
+# and its reflectance output stays on that same grid. Getting a map-projected
+# raster out of that output is a separate resampling step, done with the GLT
+# (glt_x/glt_y) carried in the RAD/OBS files' ``location`` group: for each
+# cell of the map-projected ("ortho") grid, the GLT gives the 1-based
+# (row, col) of the native-grid pixel to sample — 0 means no native pixel
+# maps there. This section reads an arbitrary ENVI file (e.g. ISOFIT's
+# reflectance output), remaps it through the GLT, and writes the result as a
+# new ENVI file with proper map info this time, since it now genuinely is on
+# a regular map grid.
+# ---------------------------------------------------------------------------
+
+_ENVI_DTYPES = {
+    1: np.uint8,
+    2: np.int16,
+    3: np.int32,
+    4: np.float32,
+    5: np.float64,
+    12: np.uint16,
+}
+
+
+# --------------------------------
+# Called by: _read_envi
+# Calls:     (none)
+# --------------------------------
+def _parse_envi_header(hdr_path: str) -> dict[str, str]:
+    """Parse an ENVI ``.hdr`` file into a ``{field: value}`` dict of raw strings."""
+    text = Path(hdr_path).read_text()
+    fields: dict[str, str] = {}
+    for m in re.finditer(r"([a-zA-Z_ ]+?)\s*=\s*(\{[^}]*\}|[^\n]+)", text, re.DOTALL):
+        key = m.group(1).strip().lower()
+        val = m.group(2).strip()
+        if val.startswith("{") and val.endswith("}"):
+            val = val[1:-1].strip()
+        fields[key] = val
+    return fields
+
+
+# --------------------------------
+# Called by: orthorectify
+# Calls:     _parse_envi_header
+# --------------------------------
+def _read_envi(hdr_path: str) -> np.ndarray:
+    """
+    Read an ENVI raster into a ``(lines, samples, bands)`` array.
+
+    Supports BIL, BIP, and BSQ interleave and the handful of ENVI data-type
+    codes ISOFIT actually writes (see ``_ENVI_DTYPES``).
+    """
+    fields = _parse_envi_header(hdr_path)
+    samples = int(fields["samples"])
+    lines = int(fields["lines"])
+    bands = int(fields["bands"])
+    interleave = fields["interleave"].lower()
+    dtype = _ENVI_DTYPES[int(fields["data type"])]
+    offset = int(fields.get("header offset", 0))
+
+    data_path = hdr_path[: -len(".hdr")] if hdr_path.endswith(".hdr") else hdr_path
+    raw = np.fromfile(data_path, dtype=dtype, offset=offset)
+
+    if interleave == "bsq":
+        return raw.reshape(bands, lines, samples).transpose(1, 2, 0)
+    if interleave == "bil":
+        return raw.reshape(lines, bands, samples).transpose(0, 2, 1)
+    if interleave == "bip":
+        return raw.reshape(lines, samples, bands)
+    raise ValueError(f"Unsupported interleave: {interleave!r}")
+
+
+# --------------------------------
+# Called by: orthorectify
+# Calls:     _decode
+# --------------------------------
+def read_glt(nc_path: str) -> dict:
+    """
+    Read the GLT (geometric lookup table) and map georeferencing from an
+    EMIT L1B RAD or OBS netCDF file's ``location`` group.
+
+    Either file works — both carry an identical ``location`` group.
+
+    Returns
+    -------
+    dict with keys ``glt_x``, ``glt_y`` (1-based native-pixel indices, 0 =
+    no data), ``geotransform`` (GDAL-style 6-element array), and
+    ``spatial_ref`` (WKT coordinate system string).
+    """
+    with h5py.File(nc_path, "r") as f:
+        glt_x = f["location"]["glt_x"][:]
+        glt_y = f["location"]["glt_y"][:]
+        geotransform = f.attrs["geotransform"][:]
+        spatial_ref = _decode(f.attrs["spatial_ref"])
+    return {
+        "glt_x": glt_x,
+        "glt_y": glt_y,
+        "geotransform": geotransform,
+        "spatial_ref": spatial_ref,
+    }
+
+
+# --------------------------------
+# Called by: orthorectify
+# Calls:     (none)
+# --------------------------------
+def apply_glt(
+    cube: np.ndarray, glt_x: np.ndarray, glt_y: np.ndarray, fill_value: float = NO_DATA
+) -> np.ndarray:
+    """
+    Resample a native-grid ``(lines, samples, bands)`` cube onto the ortho
+    grid defined by a GLT, via nearest-neighbor lookup (no interpolation —
+    each ortho cell just copies the one native pixel the GLT points at).
+
+    Parameters
+    ----------
+    cube : np.ndarray
+        Native-grid data, shape ``(lines, samples, bands)``.
+    glt_x, glt_y : np.ndarray
+        Ortho-grid arrays of 1-based native-pixel column/row indices, shape
+        ``(ortho_lines, ortho_samples)``. A value of 0 in either means no
+        native pixel maps to that ortho cell.
+    fill_value : float
+        Value written to ortho cells with no corresponding native pixel.
+
+    Returns
+    -------
+    np.ndarray
+        Shape ``(ortho_lines, ortho_samples, bands)``.
+    """
+    n_ortho_lines, n_ortho_samples = glt_x.shape
+    n_bands = cube.shape[-1]
+
+    valid = (glt_x > 0) & (glt_y > 0)
+    out = np.full((n_ortho_lines, n_ortho_samples, n_bands), fill_value, dtype=cube.dtype)
+    out[valid] = cube[glt_y[valid] - 1, glt_x[valid] - 1]
+    return out
+
+
+# --------------------------------
+# Called by: (user / external callers)
+# Calls:     _read_envi, read_glt, apply_glt, _write_envi_header
+# --------------------------------
+def orthorectify(in_envi_hdr_path: str, nc_path: str, out_basename: str) -> tuple[str, str]:
+    """
+    Orthorectify an ENVI file (e.g. apply_oe's native-grid reflectance
+    output) onto EMIT's map-projected ortho grid, using the GLT carried in
+    an EMIT L1B RAD or OBS netCDF file.
+
+    Note this can be memory-heavy for full scenes: the output array is
+    ``ortho_lines x ortho_samples x bands`` in memory at once (e.g. for a
+    typical EMIT scene with a 285-band reflectance cube, several GB).
+
+    Parameters
+    ----------
+    in_envi_hdr_path : str
+        Path to the ``.hdr`` file of the native-grid ENVI raster to
+        orthorectify (BIL, BIP, or BSQ; the matching data file is assumed to
+        sit alongside it with the ``.hdr`` suffix stripped).
+    nc_path : str
+        Path to the EMIT L1B RAD or OBS netCDF file carrying the GLT for
+        this scene.
+    out_basename : str
+        Output path without extension.  A ``.ortho`` data file (BIP) and a
+        ``.ortho.hdr`` header are written next to each other.
+
+    Returns
+    -------
+    ortho_path : str
+    hdr_path : str
+    """
+    cube = _read_envi(in_envi_hdr_path)
+    glt = read_glt(nc_path)
+
+    ortho = apply_glt(cube, glt["glt_x"], glt["glt_y"])
+    n_ortho_lines, n_ortho_samples, n_bands = ortho.shape
+
+    ortho_path = out_basename + ".ortho"
+    np.ascontiguousarray(ortho).tofile(ortho_path)  # (lines, samples, bands) C-order == BIP
+
+    gt = glt["geotransform"]
+    map_info = (
+        f"Geographic Lat/Lon, 1.0000, 1.0000, {gt[0]:.6f}, {gt[3]:.6f}, "
+        f"{abs(gt[1]):.8f}, {abs(gt[5]):.8f}, WGS-84, units=Degrees"
+    )
+
+    hdr_path = ortho_path + ".hdr"
+    _write_envi_header(
+        hdr_path,
+        samples=n_ortho_samples,
+        lines=n_ortho_lines,
+        bands=n_bands,
+        interleave="bip",
+        map_info=map_info,
+        coord_sys=glt["spatial_ref"],
+        description="EMIT GLT orthorectified output",
+    )
+    return ortho_path, hdr_path

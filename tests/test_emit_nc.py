@@ -30,6 +30,11 @@ convert_loc = emit_nc.convert_loc
 convert_obs = emit_nc.convert_obs
 convert_emit_nc = emit_nc.convert_emit_nc
 LOC_BAND_NAMES = emit_nc.LOC_BAND_NAMES
+apply_glt = emit_nc.apply_glt
+read_glt = emit_nc.read_glt
+orthorectify = emit_nc.orthorectify
+_write_envi_header = emit_nc._write_envi_header
+_read_envi = emit_nc._read_envi
 
 # ---------------------------------------------------------------------------
 # Synthetic netCDF (HDF5) fixtures
@@ -313,3 +318,119 @@ def test_convert_emit_nc_no_subdir(tmp_path, nc_pair):
     rad_nc, obs_nc, *_ = nc_pair
     paths = convert_emit_nc(str(rad_nc), str(obs_nc), str(tmp_path), subdir=False)
     assert Path(paths["rad"]).parent == tmp_path
+
+
+# ---------------------------------------------------------------------------
+# apply_glt / read_glt / orthorectify
+# ---------------------------------------------------------------------------
+
+GEOTRANSFORM = np.array([-120.5, 0.0005, 0.0, 35.0, 0.0, -0.0005])
+SPATIAL_REF = 'GEOGCS["WGS 84",DATUM["WGS_1984"]]'
+
+
+def test_apply_glt_places_pixels_and_fills_nodata():
+    # 2x3 native cube, 1 band, distinctive values so placement is obvious.
+    cube = np.arange(6, dtype=np.float32).reshape(2, 3, 1)
+
+    # 2x2 ortho grid: three cells map to native pixels (1-based), one is nodata.
+    glt_x = np.array([[1, 3], [0, 2]], dtype=np.int32)
+    glt_y = np.array([[1, 2], [0, 1]], dtype=np.int32)
+
+    ortho = apply_glt(cube, glt_x, glt_y, fill_value=-9999.0)
+
+    assert ortho.shape == (2, 2, 1)
+    np.testing.assert_array_equal(ortho[0, 0], cube[0, 0])  # (y=1,x=1) -> native (0,0)
+    np.testing.assert_array_equal(ortho[0, 1], cube[1, 2])  # (y=2,x=3) -> native (1,2)
+    np.testing.assert_array_equal(ortho[1, 0], [-9999.0])   # glt 0 -> nodata
+    np.testing.assert_array_equal(ortho[1, 1], cube[0, 1])  # (y=1,x=2) -> native (0,1)
+
+
+def test_apply_glt_multiband_consistent():
+    cube = np.random.default_rng(3).uniform(0, 1, size=(4, 5, 3)).astype(np.float32)
+    glt_x = np.array([[2, 5], [0, 3]], dtype=np.int32)
+    glt_y = np.array([[1, 4], [0, 2]], dtype=np.int32)
+
+    ortho = apply_glt(cube, glt_x, glt_y)
+
+    np.testing.assert_array_equal(ortho[0, 0], cube[0, 1])
+    np.testing.assert_array_equal(ortho[0, 1], cube[3, 4])
+    np.testing.assert_array_equal(ortho[1, 1], cube[1, 2])
+
+
+def test_read_glt(tmp_path):
+    glt_x = np.array([[0, 1], [2, 3]], dtype=np.int32)
+    glt_y = np.array([[0, 1], [1, 2]], dtype=np.int32)
+
+    nc_path = tmp_path / "glt_test.nc"
+    with h5py.File(nc_path, "w") as f:
+        loc = f.create_group("location")
+        loc.create_dataset("glt_x", data=glt_x)
+        loc.create_dataset("glt_y", data=glt_y)
+        f.attrs["geotransform"] = GEOTRANSFORM
+        f.attrs["spatial_ref"] = SPATIAL_REF.encode()
+
+    glt = read_glt(str(nc_path))
+    np.testing.assert_array_equal(glt["glt_x"], glt_x)
+    np.testing.assert_array_equal(glt["glt_y"], glt_y)
+    np.testing.assert_allclose(glt["geotransform"], GEOTRANSFORM)
+    assert glt["spatial_ref"] == SPATIAL_REF
+
+
+@pytest.mark.parametrize("interleave", ["bil", "bip", "bsq"])
+def test_read_envi_roundtrip(tmp_path, interleave):
+    lines, samples, bands = 3, 4, 2
+    cube = np.random.default_rng(4).uniform(0, 100, size=(lines, samples, bands)).astype(
+        np.float32
+    )
+
+    data_path = tmp_path / f"test.{interleave}"
+    hdr_path = str(data_path) + ".hdr"
+    with open(data_path, "wb") as out:
+        if interleave == "bsq":
+            out.write(np.ascontiguousarray(cube.transpose(2, 0, 1)).tobytes())
+        elif interleave == "bil":
+            for i in range(lines):
+                out.write(cube[i].T.tobytes(order="C"))
+        else:  # bip
+            out.write(np.ascontiguousarray(cube).tobytes())
+
+    _write_envi_header(
+        hdr_path, samples=samples, lines=lines, bands=bands, interleave=interleave
+    )
+
+    result = _read_envi(hdr_path)
+    np.testing.assert_array_equal(result, cube)
+
+
+def test_orthorectify_end_to_end(tmp_path):
+    # A tiny "isofit output"-style native-grid ENVI file, 2 bands, BIP.
+    native = np.arange(2 * 3 * 2, dtype=np.float32).reshape(2, 3, 2)
+    native_path = tmp_path / "reflectance.bip"
+    native_hdr = str(native_path) + ".hdr"
+    with open(native_path, "wb") as out:
+        out.write(np.ascontiguousarray(native).tobytes())
+    _write_envi_header(native_hdr, samples=3, lines=2, bands=2, interleave="bip")
+
+    glt_x = np.array([[1, 2], [0, 3]], dtype=np.int32)
+    glt_y = np.array([[1, 1], [0, 2]], dtype=np.int32)
+    nc_path = tmp_path / "glt.nc"
+    with h5py.File(nc_path, "w") as f:
+        loc = f.create_group("location")
+        loc.create_dataset("glt_x", data=glt_x)
+        loc.create_dataset("glt_y", data=glt_y)
+        f.attrs["geotransform"] = GEOTRANSFORM
+        f.attrs["spatial_ref"] = SPATIAL_REF.encode()
+
+    out_base = str(tmp_path / "ortho_out")
+    ortho_path, hdr_path = orthorectify(native_hdr, str(nc_path), out_base)
+
+    raw = np.fromfile(ortho_path, dtype=np.float32).reshape(2, 2, 2)
+    np.testing.assert_array_equal(raw[0, 0], native[0, 0])
+    np.testing.assert_array_equal(raw[0, 1], native[0, 1])
+    np.testing.assert_array_equal(raw[1, 0], [-9999.0, -9999.0])
+    np.testing.assert_array_equal(raw[1, 1], native[1, 2])
+
+    hdr = Path(hdr_path).read_text()
+    assert "map info" in hdr
+    assert "-120.500000" in hdr
+    assert SPATIAL_REF in hdr
