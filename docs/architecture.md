@@ -5,6 +5,48 @@ Readers convert on-disk products into a single, shared in-memory format (an
 `xarray.Dataset`), and writers consume that same format. Standardizing on one
 format is what lets any reader feed any writer without bespoke conversions.
 
+## High-level flow
+
+An input product is routed through dispatch to a matching reader, collapses to the
+common `xarray.Dataset`, then flows out through a chosen writer to a saved product.
+
+```mermaid
+flowchart LR
+    in["Input product<br/>(ENVI, NetCDF, GeoTIFF…)"]
+
+    dispatch{{"engine=isoio<br/>dispatch"}}
+
+    subgraph readers["Readers"]
+        direction TB
+        r_envi["ENVI"]
+        r_nc["NetCDF"]
+        r_tif["GeoTIFF"]
+    end
+
+    common(["Common<br/>xarray.Dataset"])
+
+    subgraph writers["Writers"]
+        direction TB
+        w_envi["ENVI"]
+        w_nc["NetCDF"]
+        w_zarr["Zarr"]
+    end
+
+    out["Saved product"]
+
+    in --> dispatch
+    dispatch -->|picks best match| r_envi & r_nc & r_tif
+    r_envi & r_nc & r_tif --> common
+    common -->|choose writer| w_envi & w_nc & w_zarr
+    w_envi & w_nc & w_zarr --> out
+
+    classDef hub fill:#e8f0fe,stroke:#4285f4,stroke-width:2px;
+    class common hub;
+```
+
+The pinch at the **common `xarray.Dataset`** is the point — every reader fans in to
+it, every writer fans out from it, so any input format can become any output format.
+
 ## System diagram
 
 ```mermaid
