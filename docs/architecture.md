@@ -91,7 +91,7 @@ right. There are two flavors:
 
 ```mermaid
 flowchart LR
-    call["xr.open_dataset(path, engine=…)"]
+    entry["xr.open_dataset(path, engine=…)"]
 
     subgraph ep["xarray.backends entry points"]
         e_auto["isoio"]
@@ -110,7 +110,7 @@ flowchart LR
 
     common(["Common<br/>xarray.Dataset"])
 
-    call --> e_auto & e_envi & e_nc
+    entry --> e_auto & e_envi & e_nc
     e_auto --> dispatch
     dispatch -->|guess_can_open| reg
     reg -->|selected reader| dispatch
